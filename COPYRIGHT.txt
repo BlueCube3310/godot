@@ -457,6 +457,12 @@ Copyright: 1998-2026, Gilles Vollant
  2009-2010, Mathias Svensson
 License: Zlib
 
+Files: thirdparty/misc/bc7enc.c
+ thirdparty/misc/bc7enc.h
+Comment: bc7enc
+Copyright: 2020, Rich Geldreich
+License: Expat
+
 Files: thirdparty/misc/bcdec.h
 Comment: bcdec
 Copyright: 2022, Sergii Kudlai

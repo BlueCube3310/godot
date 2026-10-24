@@ -800,6 +800,10 @@ Patches:
 
 Collection of single-file libraries used in Godot components.
 
+- `bc7enc.{c,h}`
+  * Upstream: https://github.com/richgel999/bc7enc
+  * Version: git (f66c2e489b07138f2673a2fb3d27c1aa1d565c48, 2022)
+  * License: MIT
 - `bcdec.h`
   * Upstream: https://github.com/iOrange/bcdec
   * Version: git (3b29f8f44466c7d59852670f82f53905cf627d48, 2024)

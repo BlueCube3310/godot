@@ -31,6 +31,7 @@ env_cvtt.Prepend(CPPPATH=[thirdparty_dir])
 env_thirdparty = env_cvtt.Clone()
 env_thirdparty.disable_warnings()
 env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+env_thirdparty.add_source_files(thirdparty_obj, ["#thirdparty/misc/bc7enc.c"])
 env.modules_sources += thirdparty_obj
 
 # Godot source files

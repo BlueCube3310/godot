@@ -35,18 +35,20 @@
 #include "core/string/print_string.h"
 #include "core/templates/safe_refcount.h"
 
+#include <thirdparty/misc/bc7enc.h>
+
 #include <ConvectionKernels.h>
 
 struct CVTTCompressionJobParams {
 	bool is_hdr = false;
 	bool is_signed = false;
 	int bytes_per_pixel = 0;
-	cvtt::BC7EncodingPlan bc7_plan;
+	bc7enc_compress_block_params bc7enc_params;
 	cvtt::Options options;
 };
 
 struct CVTTCompressionRowTask {
-	Vector<uint8_t> in_mm;
+	const uint8_t *in_mm = nullptr;
 	uint8_t *out_mm_bytes = nullptr;
 	int y_start = 0;
 	int width = 0;
@@ -57,11 +59,13 @@ struct CVTTCompressionJobQueue {
 	CVTTCompressionJobParams job_params;
 	const CVTTCompressionRowTask *job_tasks = nullptr;
 	uint32_t num_tasks = 0;
-	SafeNumeric<uint32_t> current_task;
 };
 
+static Mutex bc7enc_init_mutex;
+static bool bc7enc_initialized = false;
+
 static void _digest_row_task(const CVTTCompressionJobParams &p_job_params, const CVTTCompressionRowTask &p_row_task) {
-	const uint8_t *in_bytes = p_row_task.in_mm.ptr();
+	const uint8_t *in_bytes = p_row_task.in_mm;
 	uint8_t *out_bytes = p_row_task.out_mm_bytes;
 	int w = p_row_task.width;
 	int h = p_row_task.height;
@@ -107,24 +111,24 @@ static void _digest_row_task(const CVTTCompressionJobParams &p_job_params, const
 			}
 		}
 
-		uint8_t output_blocks[16 * cvtt::NumParallelBlocks];
+		uint32_t num_real_blocks = MIN(((w - x_start) + 3) / 4, cvtt::NumParallelBlocks);
 
 		if (is_hdr) {
+			uint8_t output_blocks[16 * cvtt::NumParallelBlocks];
+
 			if (is_signed) {
 				cvtt::Kernels::EncodeBC6HS(output_blocks, input_blocks_hdr, p_job_params.options);
 			} else {
 				cvtt::Kernels::EncodeBC6HU(output_blocks, input_blocks_hdr, p_job_params.options);
 			}
+
+			memcpy(out_bytes, output_blocks, 16 * num_real_blocks);
 		} else {
-			cvtt::Kernels::EncodeBC7(output_blocks, input_blocks_ldr, p_job_params.options, p_job_params.bc7_plan);
+			for (int i = 0; i < num_real_blocks; i++) {
+				bc7enc_compress_block(out_bytes + 16 * i, input_blocks_ldr[i].m_pixels, &p_job_params.bc7enc_params);
+			}
 		}
 
-		unsigned int num_real_blocks = ((w - x_start) + 3) / 4;
-		if (num_real_blocks > cvtt::NumParallelBlocks) {
-			num_real_blocks = cvtt::NumParallelBlocks;
-		}
-
-		memcpy(out_bytes, output_blocks, 16 * num_real_blocks);
 		out_bytes += 16 * num_real_blocks;
 	}
 }
@@ -143,6 +147,13 @@ static void _digest_job_queue(void *p_job_queue, uint32_t p_index) {
 
 void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::BPTCFormat p_bptc_format) {
 	uint64_t start_time = OS::get_singleton()->get_ticks_msec();
+
+	bc7enc_init_mutex.lock();
+	if (!bc7enc_initialized) {
+		bc7enc_compress_block_init();
+		bc7enc_initialized = true;
+	}
+	bc7enc_init_mutex.unlock();
 
 	if (p_image->is_compressed()) {
 		return; //do not compress, already compressed
@@ -165,11 +176,12 @@ void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::
 
 	cvtt::Options options;
 	uint32_t flags = cvtt::Flags::Default;
-	flags |= cvtt::Flags::BC7_RespectPunchThrough;
 	if (p_channels == Image::USED_CHANNELS_RG) { //guessing this is a normal map
 		flags |= cvtt::Flags::Uniform;
 	}
 	options.flags = flags;
+
+	bool linear_weights = p_channels == Image::USED_CHANNELS_R || Image::USED_CHANNELS_RG;
 
 	Image::Format target_format = Image::FORMAT_BPTC_RGBA;
 
@@ -209,7 +221,14 @@ void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::
 	job_queue.job_params.is_signed = is_signed;
 	job_queue.job_params.options = options;
 	job_queue.job_params.bytes_per_pixel = is_hdr ? 6 : 4;
-	cvtt::Kernels::ConfigureBC7EncodingPlanFromQuality(job_queue.job_params.bc7_plan, 5);
+
+	bc7enc_compress_block_params_init(&job_queue.job_params.bc7enc_params);
+
+	if (linear_weights) {
+		bc7enc_compress_block_params_init_linear_weights(&job_queue.job_params.bc7enc_params);
+	} else {
+		bc7enc_compress_block_params_init_perceptual_weights(&job_queue.job_params.bc7enc_params);
+	}
 
 	// Amdahl's law (Wikipedia)
 	// If a program needs 20 hours to complete using a single thread, but a one-hour portion of the program cannot be parallelized,
@@ -218,54 +237,17 @@ void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::
 	//
 	// The number of executions with different inputs can be increased while the latency is the same.
 
-	Vector<CVTTCompressionRowTask> tasks;
+	LocalVector<CVTTCompressionRowTask> tasks;
 
 	for (int i = 0; i <= mm_count; i++) {
-		Vector<uint8_t> in_data;
 		int width, height;
 		Image::get_image_mipmap_offset_and_dimensions(w, h, target_format, i, width, height);
+		int64_t src_ofs = p_image->get_mipmap_offset(i);
 
-		int bw = width % 4 != 0 ? width + (4 - width % 4) : width;
-		int bh = height % 4 != 0 ? height + (4 - height % 4) : height;
+		int bw = (width + 3) & ~0x03;
+		int bh = (height + 3) & ~0x03;
 
-		int64_t src_mip_ofs, src_mip_size;
-		int src_mip_w, src_mip_h;
-		p_image->get_mipmap_offset_size_and_dimensions(i, src_mip_ofs, src_mip_size, src_mip_w, src_mip_h);
-
-		// Pad textures to nearest block by smearing.
-		if (width != src_mip_w || height != src_mip_h) {
-			const uint8_t *src_mip_read = p_image->ptr() + src_mip_ofs;
-
-			// Reserve the buffer for padded image data.
-			int px_size = Image::get_format_pixel_size(p_image->get_format());
-			in_data.resize(width * height * px_size);
-			uint8_t *ptrw = in_data.ptrw();
-
-			int x = 0, y = 0;
-			for (y = 0; y < src_mip_h; y++) {
-				for (x = 0; x < src_mip_w; x++) {
-					memcpy(ptrw + (width * y + x) * px_size, src_mip_read + (src_mip_w * y + x) * px_size, px_size);
-				}
-
-				// First, smear in x.
-				for (; x < width; x++) {
-					memcpy(ptrw + (width * y + x) * px_size, ptrw + (width * y + x - 1) * px_size, px_size);
-				}
-			}
-
-			// Then, smear in y.
-			for (; y < height; y++) {
-				for (x = 0; x < width; x++) {
-					memcpy(ptrw + (width * y + x) * px_size, ptrw + (width * y + x - width) * px_size, px_size);
-				}
-			}
-		} else {
-			// Create a buffer filled with the source mip layer data.
-			in_data.resize(src_mip_size);
-			memcpy(in_data.ptrw(), p_image->ptr() + src_mip_ofs, src_mip_size);
-		}
-
-		//const uint8_t *in_bytes = &rb[src_ofs];
+		const uint8_t *in_bytes = &p_image->ptr()[src_ofs];
 		uint8_t *out_bytes = &wb[dst_ofs];
 
 		for (int y_start = 0; y_start < height; y_start += 4) {
@@ -273,7 +255,7 @@ void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::
 			row_task.width = width;
 			row_task.height = height;
 			row_task.y_start = y_start;
-			row_task.in_mm = in_data;
+			row_task.in_mm = in_bytes;
 			row_task.out_mm_bytes = out_bytes;
 
 			tasks.push_back(row_task);
@@ -284,123 +266,18 @@ void image_compress_cvtt(Image *p_image, Image::UsedChannels p_channels, Image::
 		dst_ofs += Image::get_format_pixels_shifted(target_format, MAX(4, bw) * MAX(4, bh));
 	}
 
-	const CVTTCompressionRowTask *tasks_rb = tasks.ptr();
-
-	job_queue.job_tasks = &tasks_rb[0];
-	job_queue.num_tasks = static_cast<uint32_t>(tasks.size());
+	job_queue.job_tasks = tasks.ptr();
+	job_queue.num_tasks = tasks.size();
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_native_group_task(&_digest_job_queue, &job_queue, WorkerThreadPool::get_singleton()->get_thread_count(), -1, true, SNAME("CVTT Compress"));
 	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 
 	p_image->set_data(w, h, p_image->has_mipmaps(), target_format, data);
 
-	print_verbose(vformat("CVTT: Encoding took %d ms.", OS::get_singleton()->get_ticks_msec() - start_time));
-}
-
-void image_decompress_cvtt(Image *p_image) {
-	Image::Format target_format;
-	bool is_signed = false;
-	bool is_hdr = false;
-
-	Image::Format input_format = p_image->get_format();
-
-	switch (input_format) {
-		case Image::FORMAT_BPTC_RGBA:
-			target_format = Image::FORMAT_RGBA8;
-			break;
-		case Image::FORMAT_BPTC_RGBF:
-		case Image::FORMAT_BPTC_RGBFU:
-			target_format = Image::FORMAT_RGBH;
-			is_signed = (input_format == Image::FORMAT_BPTC_RGBF);
-			is_hdr = true;
-			break;
-		default:
-			return; // Invalid input format
-	};
-
-	int w = p_image->get_width();
-	int h = p_image->get_height();
-
-	const uint8_t *rb = p_image->get_data().ptr();
-
-	Vector<uint8_t> data;
-	int64_t target_size = Image::get_image_data_size(w, h, target_format, p_image->has_mipmaps());
-	int mm_count = p_image->get_mipmap_count();
-	data.resize(target_size);
-
-	uint8_t *wb = data.ptrw();
-
-	int bytes_per_pixel = is_hdr ? 6 : 4;
-
-	int64_t dst_ofs = 0;
-
-	for (int i = 0; i <= mm_count; i++) {
-		int64_t src_ofs = p_image->get_mipmap_offset(i);
-
-		const uint8_t *in_bytes = &rb[src_ofs];
-		uint8_t *out_bytes = &wb[dst_ofs];
-
-		cvtt::PixelBlockU8 output_blocks_ldr[cvtt::NumParallelBlocks];
-		cvtt::PixelBlockF16 output_blocks_hdr[cvtt::NumParallelBlocks];
-
-		for (int y_start = 0; y_start < h; y_start += 4) {
-			int y_end = y_start + 4;
-
-			for (int x_start = 0; x_start < w; x_start += 4 * cvtt::NumParallelBlocks) {
-				uint8_t input_blocks[16 * cvtt::NumParallelBlocks];
-				memset(input_blocks, 0, sizeof(input_blocks));
-
-				unsigned int num_real_blocks = ((w - x_start) + 3) / 4;
-				if (num_real_blocks > cvtt::NumParallelBlocks) {
-					num_real_blocks = cvtt::NumParallelBlocks;
-				}
-
-				memcpy(input_blocks, in_bytes, 16 * num_real_blocks);
-				in_bytes += 16 * num_real_blocks;
-
-				int x_end = x_start + 4 * num_real_blocks;
-
-				if (is_hdr) {
-					if (is_signed) {
-						cvtt::Kernels::DecodeBC6HS(output_blocks_hdr, input_blocks);
-					} else {
-						cvtt::Kernels::DecodeBC6HU(output_blocks_hdr, input_blocks);
-					}
-				} else {
-					cvtt::Kernels::DecodeBC7(output_blocks_ldr, input_blocks);
-				}
-
-				for (int y = y_start; y < y_end; y++) {
-					int first_input_element = (y - y_start) * 4;
-					uint8_t *row_start;
-					if (y >= h) {
-						row_start = out_bytes + (h - 1) * (w * bytes_per_pixel);
-					} else {
-						row_start = out_bytes + y * (w * bytes_per_pixel);
-					}
-
-					for (int x = x_start; x < x_end; x++) {
-						uint8_t *pixel_start;
-						if (x >= w) {
-							pixel_start = row_start + (w - 1) * bytes_per_pixel;
-						} else {
-							pixel_start = row_start + x * bytes_per_pixel;
-						}
-
-						int block_index = (x - x_start) / 4;
-						int block_element = (x - x_start) % 4 + first_input_element;
-						if (is_hdr) {
-							memcpy(pixel_start, output_blocks_hdr[block_index].m_pixels[block_element], bytes_per_pixel);
-						} else {
-							memcpy(pixel_start, output_blocks_ldr[block_index].m_pixels[block_element], bytes_per_pixel);
-						}
-					}
-				}
-			}
-		}
-
-		dst_ofs += w * h * bytes_per_pixel;
-		w >>= 1;
-		h >>= 1;
-	}
-	p_image->set_data(p_image->get_width(), p_image->get_height(), p_image->has_mipmaps(), target_format, data);
+	print_verbose(
+			vformat("CVTT: Encoding a %dx%d image with %d mipmaps as %s took %d ms.",
+					w,
+					h,
+					p_image->get_mipmap_count(),
+					Image::get_format_name(target_format),
+					OS::get_singleton()->get_ticks_msec() - start_time));
 }
